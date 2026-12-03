@@ -88,15 +88,43 @@ def tpl_from_submit(body_form, cat_id, cat_path=''):
 # ══════════ 页面探测 ══════════
 PROBE_JS = r"""
 () => {
-  const s = JSON.stringify(window.Json || {});
+  const J = window.Json || {};
+  const fv = (J.models && J.models.formValues) || null;
+  const s = JSON.stringify(J);
   const mi = s.match(/"id"\s*:\s*"?(\d{9,})"?/);
-  // 当前类目下的属性项 label
-  const props = [...document.querySelectorAll('div.sell-catProp-item')].map(function(b){
-    const lab = b.querySelector('.left-wrap');
-    return ((lab ? lab.innerText : '') || '').trim().slice(0, 12);
+
+  // 属性项容器：多选择器取并集。淘宝改过 class 名（sell-component-item-prop-item
+  // → sell-catProp-item），而且部分类目根本不渲染 — 写只死一个必翻车。
+  const sels = ['div.sell-catProp-item', 'div.sell-component-item-prop-item',
+                'div[class*=prop-item]'];
+  let nodes = [];
+  for (const q of sels) {
+    const n = document.querySelectorAll(q);
+    if (n.length > nodes.length) nodes = n;
+  }
+  const props = [...nodes].map(function (b) {
+    const lab = b.querySelector('.left-wrap') || b.querySelector('[class*=label]') || b;
+    return ((lab.innerText || '') || '').trim().split('\n')[0].slice(0, 12);
   }).filter(Boolean);
-  return {itemId: mi ? mi[1] : null, props: props,
-          ready: document.querySelectorAll('div.sell-catProp-item').length};
+
+  // 就绪判据用 formValues 而不是页面文案：「没有信息」是优化面板的空状态文案，
+  // 正常页面天天出现，拿它当骨架屏标志会白等。
+  const ready = fv ? Object.keys(fv).length : 0;
+
+  const out = {itemId: mi ? mi[1] : null, props: props, ready: ready,
+               propCount: nodes.length, pageLen: (document.body.innerText || '').length};
+
+  // 下面几项是「换店铺/换类目最容易报废」的参数，体检时要用
+  try {
+    const cp = (fv && fv.catProp) || {};
+    out.catPropKeys = Object.keys(cp);
+    out.brand = cp['p-20000'] || null;              // 品牌枚举，跨店铺必变
+    out.catId = (fv && fv.catId) || null;
+    out.freightTpl = (fv && fv.tbExtractWay) ? fv.tbExtractWay.template : null;
+    out.hasSku = !!(fv && fv.sku && fv.sku.length);
+    out.saleProp = !!(fv && fv.saleProp && fv.saleProp.length);
+  } catch (e) {}
+  return out;
 }
 """
 
@@ -113,6 +141,108 @@ def open_publish_page(ctx, cat_id, timeout_s=45):
             break
         pg.wait_for_timeout(1000)
     return pg, info.get('itemId'), info.get('props') or []
+
+
+# ══════════ 通用自愈：模板 vs 当次页面 ══════════
+# 原则：判据只用「页面事实上有什么」，不写死店铺 ID / 类目 ID / 属性键。
+# 换店换类目时，同一批现象会重复出现，修法也应该照样成立。
+
+def diagnose_tpl(tpl, page_info):
+    """跨店铺 / 跨类目的通用体检。返回 (problems, ok)。
+
+    problems 每条：{'kind', 'detail', 'fixable'}
+    kind 都是客观现象，不绑本地环境：
+      no_tpl / no_body / cat_mismatch / props_changed /
+      brand_mismatch / freight_mismatch / sku_shape
+    """
+    if not tpl:
+        return [{'kind': 'no_tpl', 'detail': '没有模板，需先抓一次真实报文',
+                 'fixable': False}], False
+    if not tpl.get('template'):
+        return [{'kind': 'no_body', 'detail': '模板里没有 jsonBody',
+                 'fixable': False}], False
+
+    info = page_info or {}
+    probs = []
+
+    # 1) 类目
+    tpl_cat, page_cat = str(tpl.get('catId') or ''), str(info.get('catId') or '')
+    if tpl_cat and page_cat and tpl_cat != page_cat:
+        probs.append({'kind': 'cat_mismatch',
+                      'detail': '模板类目 %s ≠ 页面类目 %s' % (tpl_cat, page_cat),
+                      'fixable': False})
+
+    # 2) 属性项清单
+    got = list(info.get('props') or [])
+    rec = tpl.get('page_props')
+    if rec and got and set(rec) != set(got):
+        probs.append({'kind': 'props_changed',
+                      'detail': '页面属性项变化（新增 %s / 消失 %s）'
+                                % (sorted(set(got) - set(rec)) or '-',
+                                   sorted(set(rec) - set(got)) or '-'),
+                      'fixable': False})
+
+    body = tpl.get('template') or {}
+
+    # 3) 品牌枚举 —— 换店铺最常栽，而且可以就地修
+    tpl_brand = (body.get('catProp') or {}).get('p-20000')
+    page_brand = info.get('brand')
+    if isinstance(tpl_brand, dict) and isinstance(page_brand, dict):
+        tv, pv = tpl_brand.get('value'), page_brand.get('value')
+        if tv and pv and str(tv) != str(pv):
+            probs.append({'kind': 'brand_mismatch',
+                          'detail': '模板品牌 %s(%s) ≠ 页面 %s(%s)'
+                                    % (tv, tpl_brand.get('text'), pv, page_brand.get('text')),
+                          'fixable': True})
+
+    # 4) 运费模板 —— 换店铺另一个必栽点
+    tpl_fr = (body.get('tbExtractWay') or {}).get('template')
+    page_fr = info.get('freightTpl')
+    if tpl_fr and page_fr and str(tpl_fr) != str(page_fr):
+        probs.append({'kind': 'freight_mismatch',
+                      'detail': '模板运费 %s ≠ 页面 %s' % (tpl_fr, page_fr),
+                      'fixable': True})
+
+    # 5) SKU 结构错配
+    tpl_has_sku = bool((body.get('saleProp') or []) or (body.get('sku') or []))
+    page_has_sku = bool(info.get('hasSku'))
+    if tpl_has_sku != page_has_sku:
+        probs.append({'kind': 'sku_shape',
+                      'detail': '模板%s SKU 结构，页面%s'
+                                % ('有' if tpl_has_sku else '无',
+                                   '有' if page_has_sku else '无'),
+                      'fixable': False})
+
+    hard = [p for p in probs if not p['fixable']]
+    return probs, not hard
+
+
+def autofix_tpl(tpl, page_info, probs):
+    """把可修项就地改掉，返回 (new_tpl, notes)。不碰不可修项。"""
+    import copy
+    t = copy.deepcopy(tpl)
+    notes = []
+    info = page_info or {}
+    body = t.get('template') or {}
+
+    for p in probs:
+        if p['kind'] == 'brand_mismatch':
+            pb = info.get('brand')
+            if isinstance(pb, dict) and pb.get('value'):
+                cp = body.get('catProp') or {}
+                cp['p-20000'] = {'value': pb['value'], 'text': pb.get('text', '')}
+                body['catProp'] = cp
+                notes.append('品牌已对齐页面：%s' % pb.get('text'))
+        elif p['kind'] == 'freight_mismatch':
+            pfr = info.get('freightTpl')
+            if pfr:
+                tw = body.get('tbExtractWay') or {}
+                tw['template'] = pfr
+                body['tbExtractWay'] = tw
+                notes.append('运费模板已对齐页面：%s' % pfr)
+
+    t['template'] = body
+    return t, notes
 
 
 def check_tpl(tpl, page_props):
@@ -336,17 +466,24 @@ def heal_lookup(raw):
 
 # ══════════ 批处理驱动 ══════════
 async def _open_page(ctx, cat_id, timeout_s=45):
-    """异步打开一个发品页，等属性区渲染。返回 (page, itemId, props)。"""
+    """异步打开一个发品页，等属性区渲染。返回 (page, itemId, info)。
+
+    info 是 PROBE_JS 的完整输出（含 props / ready / catId / brand / freightTpl /
+    hasSku），体检要用这些，所以整份传回去而不是只传 props。
+    """
     pg = await ctx.new_page()
     await pg.goto(PUBLISH_URL % cat_id, wait_until='domcontentloaded', timeout=90000)
     t0 = time.time()
-    info = {'itemId': None, 'props': [], 'ready': 0}
+    info = {}
     while time.time() - t0 < timeout_s:
-        info = await pg.evaluate(PROBE_JS)
+        try:
+            info = await pg.evaluate(PROBE_JS)
+        except Exception:
+            info = {}
         if info.get('ready', 0) >= 1:
             break
         await pg.wait_for_timeout(1000)
-    return pg, info.get('itemId'), info.get('props') or []
+    return pg, info.get('itemId'), info
 
 
 async def push_batch(ctx, items, cat_id,
@@ -371,16 +508,34 @@ async def push_batch(ctx, items, cat_id,
                                                     '   [有视频]' if it.get('video') else ''))
         return res
 
-    # 1. 首开一页：校验模板 + 顺带发一个 itemId
-    pg, first_id, props = await _open_page(ctx, cat_id)
-    ok, reason = check_tpl(tpl, props)
-    res['tpl_ok'] = ok
-    res['notes'].append('模板校验: %s' % reason)
-    log('[1] 模板校验: %s' % reason)
+    # 1. 首开一页：体检模板（能用页面数据现修的先生效）
+    pg, first_id, page_info = await _open_page(ctx, cat_id)
+    probs, hard_ok = diagnose_tpl(tpl, page_info)
+    if probs:
+        log('[1] 模板体检（页面：类目 %s / 属性项 %d / 品牌 %s / 运费 %s）'
+            % (page_info.get('catId'), page_info.get('propCount', 0),
+               (page_info.get('brand') or {}).get('text', '-'),
+               page_info.get('freightTpl') or '-'))
+        for p in probs:
+            log('    %s %s%s' % ('✗' if not p['fixable'] else '○', p['detail'],
+                                 '   (可自动修)' if p['fixable'] else ''))
+        if any(p['fixable'] for p in probs):
+            tpl, fixes = autofix_tpl(tpl, page_info, probs)
+            for f in fixes:
+                log('    ↳ %s' % f)
+            probs, hard_ok = diagnose_tpl(tpl, page_info)      # 修完复检
+            left = [p for p in probs if not p['fixable']]
+            hard_ok = not left
+    else:
+        log('[1] 模板体检：通过（类目 %s / 属性项 %d）'
+            % (page_info.get('catId'), page_info.get('propCount', 0)))
+    res['tpl_ok'] = hard_ok
+    res['notes'].append('模板体检: %s' % ('通过' if hard_ok else '存在需重抓的问题'))
     await pg.close()
-    if not ok:
+    if not hard_ok:
+        why = '；'.join(p['detail'] for p in probs if not p['fixable']) or '模板不可用'
         for it in items:
-            res['skipped'].append(dict(it, why=reason))
+            res['skipped'].append(dict(it, why=why))
         return res
 
     # 2. 传图（低并发 + 间隔 + 缓存；captcha 即熔断）
@@ -466,7 +621,7 @@ async def push_batch(ctx, items, cat_id,
         if it.get('itemId'):
             return
         try:
-            p, iid, _ = await _open_page(ctx, cat_id)
+            p, iid, _info = await _open_page(ctx, cat_id)
             it['itemId'] = iid
             await p.close()
         except Exception as e:
