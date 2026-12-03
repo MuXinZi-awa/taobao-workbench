@@ -451,10 +451,31 @@ async def capture_submit_body(ctx, item_id, timeout_s=60, log=print):
         await pg.wait_for_timeout(1000)
 
     await pg.wait_for_timeout(5000)
+    # 点击提交。先试常规点击，不行就用 JS 直接派发（某些类目/子账号下按钮被遮挡）
+    clicked = False
     try:
-        await pg.get_by_text('提交宝贝信息', exact=True).first.click(timeout=15000)
+        await pg.get_by_text('提交宝贝信息', exact=True).first.click(timeout=12000)
+        clicked = True
     except Exception as e:
-        log('  点提交异常: %s' % str(e)[:60])
+        log('  常规点击失败(%s)，改用 JS 派发' % str(e)[:50])
+    if not clicked:
+        try:
+            await pg.evaluate("""() => {
+              const vis = e => !!(e.offsetWidth || e.offsetHeight);
+              const cand = [...document.querySelectorAll('button,a,div[role=button],span')]
+                .filter(e => vis(e) && (e.innerText || '').trim() === '提交宝贝信息');
+              if (cand.length) {
+                const el = cand[cand.length - 1];
+                el.scrollIntoView({block: 'center'});
+                el.click();
+                return true;
+              }
+              return false;
+            }""")
+            clicked = True
+            log('  JS 派发已执行')
+        except Exception as e:
+            log('  JS 派发也失败: %s' % str(e)[:60])
     await pg.wait_for_timeout(6000)
     try:
         await pg.close()
