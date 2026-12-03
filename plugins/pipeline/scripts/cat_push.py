@@ -686,6 +686,105 @@ async def switch_category(ctx, item_id, cat_path, timeout_s=90, log=print):
             pass
 
 
+async def attach_detail_images(ctx, item_id, image_paths, width=750, log=print):
+    """给商品挂详情图（按传入顺序纵向拼接）。
+
+    淘宝详情是「图片纵向拼接」，存两份且必须一致：
+      desc                  HTML 字符串（<img> 列表）
+      descRepublicOfSell    结构化参数（detailParam 里带 imageUrls/height/width）
+
+    图片用素材库现成的 TDS_详情图/*.jpg（250 个品都有），不需要再渲染 HTML。
+
+    注意：
+    - descPageCommitParam.userId 是店铺 ID，不能写 0，从当前商品的 formValues 取
+    - groupId 每次重新生成，不要复用
+    - imageUrls 在 detailParam 里是 //img... 形式（不带 https:）
+    """
+    from PIL import Image
+    import uuid
+
+    paths = [p for p in (image_paths or []) if os.path.exists(p)][:20]
+    if not paths:
+        return {'status': 'err', 'why': '没有可用图片'}
+
+    # ① 先读当前表单：拿 userId（店铺 ID）和现有 desc 结构
+    pg = await ctx.new_page()
+    try:
+        await pg.goto(PUBLISH_ITEM_URL % item_id, wait_until='domcontentloaded', timeout=90000)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            try:
+                if (await pg.evaluate(PROBE_JS)).get('ready', 0) >= 1:
+                    break
+            except Exception:
+                pass
+            await pg.wait_for_timeout(1000)
+        await pg.wait_for_timeout(5000)
+        base = await pg.evaluate("""() => { try {
+          const fv = window.Json.models.formValues;
+          const d = fv.descRepublicOfSell || {};
+          return {uid: (d.descPageCommitParam && d.descPageCommitParam.userId) || null,
+                  hasDesc: !!fv.desc, catId: fv.catId};
+        } catch (e) { return {}; } }""")
+    finally:
+        try:
+            await pg.close()
+        except Exception:
+            pass
+
+    uid = base.get('uid')
+    if not uid:
+        return {'status': 'err', 'why': '拿不到店铺 userId，无法构造 descPageCommitParam'}
+    log('  店铺 userId = %s' % uid)
+
+    # ② 上传图
+    ups = []
+    for p in paths:
+        try:
+            url, _pix = await upload_image(ctx, p)
+            im = Image.open(p)
+            w, h = im.size
+            ups.append({'url': url, 'w': w, 'h': h})
+            log('  ✓ %s  %dx%d' % (os.path.basename(p), w, h))
+        except Exception as e:
+            log('  ✗ %s: %s' % (os.path.basename(p), str(e)[:60]))
+    if not ups:
+        return {'status': 'err', 'why': '全部上传失败'}
+
+    # ③ 组装 params + HTML
+    params, htmls = [], []
+    for u in ups:
+        w, h = u['w'], u['h']
+        dh = int(round(h * width / w)) if w else h
+        params.append({
+            'groupId': 'group' + uuid.uuid4().hex[:14],
+            'height': dh,
+            'hyperlinks': [], 'imageIds': [],
+            'imageUrls': [u['url'].replace('https:', '')],
+            'reuseImg': False, 'size': 0, 'skus': [],
+            'splitHeight': max(1, dh // 2),
+            'width': width,
+        })
+        htmls.append('<img style="display: block;width: 100.0%%;" src="%s">' % u['url'])
+
+    desc_html = ('<div style="width: %d.0px;height: auto;overflow: hidden;">'
+                 '<div style="width: %d.0px;height: auto;overflow: hidden;">%s</div></div>'
+                 % (width, width, ''.join(htmls)))
+
+    desc_obj = {'descPageCommitParam': {
+        'opt': 0, 'clientType': 1, 'bizSource': 'sell',
+        'userId': uid, 'itemId': int(item_id), 'templateId': 0,
+        'detailParam': json.dumps({'params': params}, ensure_ascii=False,
+                                  separators=(',', ':')),
+    }}
+
+    # ④ 提交（desc 和 descRepublicOfSell 一起改）
+    r = await edit_item(ctx, item_id,
+                        {'desc': desc_html, 'descRepublicOfSell': desc_obj}, log=log)
+    r['images'] = len(ups)
+    return r
+
+
 # ══════════ 自愈：把失败挂到已知问题 ══════════
 def _fingerprints_of(it):
     """从一条问题里取出所有可用于匹配的指纹串。
