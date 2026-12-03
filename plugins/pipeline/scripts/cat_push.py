@@ -582,6 +582,110 @@ async def attach_docs(ctx, item_id, files, submit=True, timeout_s=60, log=print)
             pass
 
 
+async def switch_category(ctx, item_id, cat_path, timeout_s=90, log=print):
+    """把已有商品切到指定类目（走页面「切换类目」弹窗）。
+
+    cat_path: 类目路径列表，从一级开始，最后一个是叶子，例如
+        ['工业油品/胶粘/化学/实验室用品', '工业清洗剂', '电子及精密清洗剂']
+
+    ★ 两个必须知道的点
+    1. 换类目会**清空原类目的属性**（品牌/型号等要重填）；标题/价格/库存/主图/视频/SKU 保留。
+    2. 切完**必须提交**，不提交关页面就丢（跟技术规格书一个道理）。
+
+    返回 {'status': 'ok'|'err', 'catId': ….., 'catName': ….., 'why': …..}
+    """
+    if not cat_path:
+        return {'status': 'err', 'why': '没给类目路径'}
+
+    pg = await ctx.new_page()
+    try:
+        await pg.goto(PUBLISH_ITEM_URL % item_id, wait_until='domcontentloaded', timeout=90000)
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            try:
+                if (await pg.evaluate(PROBE_JS)).get('ready', 0) >= 1:
+                    break
+            except Exception:
+                pass
+            await pg.wait_for_timeout(1000)
+        await pg.wait_for_timeout(6000)
+
+        # ① 打开弹窗（类名和文字两种路径都试，淘宝改过）
+        opened = False
+        for how in ('cls', 'text'):
+            try:
+                if how == 'cls':
+                    await pg.locator('button.switch-cate-btn').first.click(timeout=8000)
+                else:
+                    await pg.get_by_text('切换类目', exact=True).first.click(timeout=8000)
+                opened = True
+                break
+            except Exception:
+                continue
+        if not opened:
+            return {'status': 'err', 'why': '找不到「切换类目」入口'}
+        await pg.wait_for_timeout(3500)
+
+        # ② 逐级选（第一级通常已选中，从第二级开始点）
+        for name in cat_path[1:] if len(cat_path) > 1 else cat_path:
+            hit = False
+            for sel in ('text=%s' % name, 'li:has-text("%s")' % name,
+                        'span:has-text("%s")' % name):
+                try:
+                    await pg.locator(sel).first.click(timeout=6000)
+                    hit = True
+                    break
+                except Exception:
+                    continue
+            if not hit:
+                log('  ✗ 没点到类目「%s」' % name)
+                return {'status': 'err', 'why': '找不到类目项: %s' % name}
+            log('  选中: %s' % name)
+            await pg.wait_for_timeout(2800)
+
+        # ③ 确定（可能有二次确认）
+        for sel in ('button:has-text("确定")', 'text=确定'):
+            try:
+                await pg.locator(sel).last.click(timeout=8000)
+                break
+            except Exception:
+                continue
+        await pg.wait_for_timeout(5000)
+        try:
+            await pg.locator('button:has-text("确定"), button:has-text("确认")').last.click(timeout=5000)
+            log('  处理了二次确认')
+        except Exception:
+            pass
+
+        # ④ 等重建
+        await pg.wait_for_timeout(9000)
+        cur = {}
+        for _ in range(20):
+            try:
+                cur = await pg.evaluate("""() => { try {
+                  const fv = window.Json.models.formValues;
+                  const cs = fv.category && fv.category.categorySelect;
+                  return {catId: cs && cs.id, catName: cs && cs.name};
+                } catch (e) { return {}; } }""")
+            except Exception:
+                cur = {}
+            if cur.get('catName') == cat_path[-1]:
+                break
+            await pg.wait_for_timeout(1500)
+
+        want = cat_path[-1]
+        ok = (cur.get('catName') == want)
+        log('  当前类目: %s (id=%s)' % (cur.get('catName'), cur.get('catId')))
+        return {'status': 'ok' if ok else 'err', 'catId': cur.get('catId'),
+                'catName': cur.get('catName'),
+                'why': '' if ok else '类目未切到「%s」' % want}
+    finally:
+        try:
+            await pg.close()
+        except Exception:
+            pass
+
+
 # ══════════ 自愈：把失败挂到已知问题 ══════════
 def _fingerprints_of(it):
     """从一条问题里取出所有可用于匹配的指纹串。
