@@ -516,6 +516,72 @@ async def edit_item(ctx, item_id, changes, log=print):
     return {'status': 'err', 'raw': txt[:400], 'heal': name, 'advice': advice}
 
 
+async def attach_docs(ctx, item_id, files, submit=True, timeout_s=60, log=print):
+    """给商品挂「技术规格书」（PDF），并跟表单一起提交。
+
+    ★ 必须提交：上传后页面会显示「审核中 xxx.pdf」，但**只是临时状态**，
+      不点提交就关页面，文档直接丢。实测两次：单上传不提交 → 重开页就没了。
+
+    页面原文要求：pdf 格式，至多 5 个，每个 10M 以内。
+    走的是独立的 POST /sellFile/fileBatchUpload，不在 submit.htm 的 jsonBody 里，
+    所以 formValues 里找不到任何 doc/pdf 键 —— 别去 jsonBody 里找。
+
+    返回 {'status': 'ok'|'err', 'uploaded': [...], 'submit': 'ok'|'skip'}
+    """
+    files = [f for f in (files or []) if os.path.exists(f)][:5]
+    if not files:
+        return {'status': 'err', 'why': '没有可用文件', 'uploaded': []}
+
+    pg = await ctx.new_page()
+    try:
+        await pg.goto(PUBLISH_ITEM_URL % item_id, wait_until='domcontentloaded', timeout=90000)
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            try:
+                info = await pg.evaluate(PROBE_JS)
+                if info.get('ready', 0) >= 1:
+                    break
+            except Exception:
+                pass
+            await pg.wait_for_timeout(1000)
+        await pg.wait_for_timeout(5000)
+
+        inputs = await pg.query_selector_all(
+            'input[type=file][accept*="PDF"], input[type=file][accept*="pdf"]')
+        if not inputs:
+            inputs = await pg.query_selector_all('input[type=file]')
+        log('  找到 %d 个文件输入框' % len(inputs))
+
+        uploaded = []
+        for f in files:
+            try:
+                await inputs[0].set_input_files(f)
+                await pg.wait_for_timeout(10000)     # 等上传（页面会出现「审核中」）
+                uploaded.append(os.path.basename(f))
+                log('  ✓ %s' % os.path.basename(f))
+            except Exception as e:
+                log('  ✗ %s: %s' % (os.path.basename(f), str(e)[:60]))
+
+        sub = 'skip'
+        if uploaded and submit:
+            log('  提交（文档必须跟表单一起提交才持久化）')
+            try:
+                await pg.get_by_text('提交宝贝信息', exact=True).first.click(timeout=15000)
+                await pg.wait_for_timeout(18000)
+                txt = await pg.evaluate("() => document.body.innerText.replace(/\\s+/g,' ')")
+                sub = 'ok' if ('提交成功' in txt or 'success' in txt.lower()) else 'unknown'
+                log('  提交结果: %s' % sub)
+            except Exception as e:
+                log('  提交异常: %s' % str(e)[:80])
+                sub = 'err'
+        return {'status': 'ok' if uploaded else 'err', 'uploaded': uploaded, 'submit': sub}
+    finally:
+        try:
+            await pg.close()
+        except Exception:
+            pass
+
+
 # ══════════ 自愈：把失败挂到已知问题 ══════════
 def _fingerprints_of(it):
     """从一条问题里取出所有可用于匹配的指纹串。
@@ -828,6 +894,8 @@ def _cli():
     ap.add_argument('--set-images', default='',
                     help='换主图，本地路径逗号分隔（最多 5 张，整组替换）')
     ap.add_argument('--set-video', default='', help='换视频，本地 mp4 路径')
+    ap.add_argument('--set-docs', default='',
+                    help='挂技术规格书 PDF，逗号分隔（最多 5 个；上传即生效，不需提交）')
     ap.add_argument('--remove-video', action='store_true', help='删除视频')
     ap.add_argument('--set-price', default='', help='改一口价')
     ap.add_argument('--set-qty', type=int, default=None, help='改库存')
@@ -851,6 +919,12 @@ def _cli():
                 out = {}
                 for iid in ids:
                     changes = {}
+
+                    # 技术规格书：独立通道，上传即生效，不进 jsonBody
+                    if args.set_docs:
+                        docs = [p.strip() for p in args.set_docs.split(',') if p.strip()]
+                        rd = await attach_docs(ctx, iid, docs)
+                        print('  文档挂载: %s' % (rd.get('uploaded') or rd.get('why')))
 
                     if args.set_images:
                         paths = [p.strip() for p in args.set_images.split(',') if p.strip()]
@@ -885,8 +959,9 @@ def _cli():
                         changes['title'] = args.set_title
 
                     if not changes:
-                        print('没有要改的字段，检查参数（--set-images / --set-video / --set-price …）')
-                        return out
+                        print('%s 无表单字段要改（若仅挂文档，已完成）' % iid)
+                        out[iid] = {'status': 'ok', 'why': 'only-docs'}
+                        continue
 
                     r = await edit_item(ctx, iid, changes)
                     out[iid] = r
