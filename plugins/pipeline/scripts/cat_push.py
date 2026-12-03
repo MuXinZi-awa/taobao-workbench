@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # scripts → pipeline → plugins → workbench → 工具 → OH-WorkSpace（五层）
@@ -402,6 +403,119 @@ async def submit_one(ctx, tpl, item, xsrf, gpf, timeout=180000):
     return {'status': 'err', 'itemId': item.get('itemId'), 'raw': txt[:400]}
 
 
+# ══════════ 编辑模式：改图 / 改视频 / 改价 / 改字段，统一入口 ══════════
+# 所有编辑都是同一件事：打开编辑页 → 截获完整提交体 → 只改 jsonBody 里的目标字段 → 直接 POST。
+# 为什么不在页面里改：前端校验看的是页面状态而不是报文，会直接拦住（「商品视频 必填项未填」）。
+# 为什么手动分段替换：整体 parse_qs + urlencode 重建会破坏报文，报「类目为空或不存在」。
+
+PUBLISH_ITEM_URL = 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=%s'
+
+# 每种模式关心的字段（供 CLI 和调用方参考，不强制）
+EDIT_MODES = {
+    'media':  ['mainImagesGroup', 'auctionVideos'],   # 主图 / 视频
+    'price':  ['price', 'quantity'],                  # 一口价 / 库存（带 SKU 的要改 sku）
+    'info':   ['title', 'catProp'],                   # 标题 / 属性
+    'detail': ['descRepublicOfSell', 'desc'],         # 详情
+}
+
+
+async def capture_submit_body(ctx, item_id, timeout_s=60, log=print):
+    """打开编辑页，点一次提交把完整 body 截下来，然后 abort（不真提交）。"""
+    pg = await ctx.new_page()
+    cap = {'body': None}
+
+    async def handler(route, request):
+        try:
+            cap['body'] = request.post_data
+        except Exception as e:
+            log('  截获异常: %s' % str(e)[:60])
+        try:
+            await route.abort()
+        except Exception:
+            pass
+
+    await pg.route('**/submit.htm*', handler)
+    try:
+        await pg.goto(PUBLISH_ITEM_URL % item_id, wait_until='domcontentloaded', timeout=90000)
+    except Exception as e:
+        log('  导航异常: %s' % str(e)[:80])
+
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        try:
+            info = await pg.evaluate(PROBE_JS)
+            if info.get('ready', 0) >= 1:
+                break
+        except Exception:
+            pass
+        await pg.wait_for_timeout(1000)
+
+    await pg.wait_for_timeout(5000)
+    try:
+        await pg.get_by_text('提交宝贝信息', exact=True).first.click(timeout=15000)
+    except Exception as e:
+        log('  点提交异常: %s' % str(e)[:60])
+    await pg.wait_for_timeout(6000)
+    try:
+        await pg.close()
+    except Exception:
+        pass
+    return cap.get('body')
+
+
+def patch_json_body(body, changes):
+    """只替换 jsonBody 的值，其他参数原样保留。changes 会 update 进 jsonBody。"""
+    prefix, _, rest = body.partition('jsonBody=')
+    raw, sep, suffix = rest.partition('&')
+    jb = json.loads(urllib.parse.unquote(raw))
+    jb.update(changes)
+    njb = urllib.parse.quote(json.dumps(jb, ensure_ascii=False, separators=(',', ':')), safe='')
+    return prefix + 'jsonBody=' + njb + (sep + suffix if sep else '')
+
+
+async def edit_item(ctx, item_id, changes, log=print):
+    """统一编辑：截获 → 改 → 直接 POST。
+
+    changes: {'mainImagesGroup': {...}} / {'auctionVideos': [...]} /
+             {'price': '99'} / {'title': '...'} …
+    返回 {'status': 'ok'|'risk'|'err', 'raw': …}
+    """
+    log('[编辑] 截获提交体 itemId=%s' % item_id)
+    body = await capture_submit_body(ctx, item_id, log=log)
+    if not body:
+        return {'status': 'err', 'why': '没截获到提交体（页面可能未就绪或被限流）'}
+
+    try:
+        nb = patch_json_body(body, changes)
+    except Exception as e:
+        return {'status': 'err', 'why': '报文改造失败: %s' % str(e)[:100]}
+
+    xsrf, gpf = await get_tokens(ctx)
+    if not xsrf or not gpf:
+        return {'status': 'err',
+                'why': 'token 缺失（xsrf=%s gpf=%s）→ 检查登录态' % (xsrf[:8] or '-', gpf[:8] or '-')}
+
+    headers = {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json, text/plain, */*',
+        'Origin': 'https://item.upload.taobao.com',
+        'Referer': PUBLISH_ITEM_URL % item_id,
+        'x-xsrf-token': xsrf,
+        'x-gpf-renderid': gpf,
+        'x-gpf-type': '0',
+    }
+    r = await ctx.request.post(SUBMIT_URL, data=nb, headers=headers, timeout=180000)
+    txt = await r.text()
+
+    if any(m in txt for m in RISK_MARKS):
+        return {'status': 'risk', 'raw': txt[:300]}
+    if '"success"' in txt or 'successUrl' in txt:
+        return {'status': 'ok', 'raw': txt[:300]}
+    name, advice = heal_lookup(txt)
+    return {'status': 'err', 'raw': txt[:400], 'heal': name, 'advice': advice}
+
+
 # ══════════ 自愈：把失败挂到已知问题 ══════════
 def _fingerprints_of(it):
     """从一条问题里取出所有可用于匹配的指纹串。
@@ -691,8 +805,8 @@ def _cli():
     from playwright.async_api import async_playwright
 
     ap = argparse.ArgumentParser(description='淘宝发品 HTTP 直推')
-    ap.add_argument('--cat', required=True, help='类目 ID，如 201746501')
-    ap.add_argument('--pool', required=True, help='品池 JSON（含 code/title/price/qty/img）')
+    ap.add_argument('--cat', default='', help='类目 ID（--mode new 必填）')
+    ap.add_argument('--pool', default='', help='品池 JSON（--mode new 必填）')
     ap.add_argument('--limit', type=int, default=0, help='只跑前 N 个')
     ap.add_argument('--cdp', default='9222', help='CDP 端口')
     ap.add_argument('--plan', action='store_true', help='只体检不提交')
@@ -706,14 +820,89 @@ def _cli():
     ap.add_argument('--video-only', action='store_true',
                     help='只发视频不提交商品（输出 contentId 到 --out）')
     ap.add_argument('--out', default='', help='--video-only 时的结果 json 路径')
+    # ── 编辑模式：上传 / 替换 / 删除 / 改字段 ──
+    ap.add_argument('--mode', choices=['new', 'edit'], default='new',
+                    help='new=新建发品（默认）；edit=改已有商品')
+    ap.add_argument('--item', default='',
+                    help='--mode edit 要用，商品 ID，多个逗号分隔')
+    ap.add_argument('--set-images', default='',
+                    help='换主图，本地路径逗号分隔（最多 5 张，整组替换）')
+    ap.add_argument('--set-video', default='', help='换视频，本地 mp4 路径')
+    ap.add_argument('--remove-video', action='store_true', help='删除视频')
+    ap.add_argument('--set-price', default='', help='改一口价')
+    ap.add_argument('--set-qty', type=int, default=None, help='改库存')
+    ap.add_argument('--set-title', default='', help='改标题')
     args = ap.parse_args()
 
-    items = json.load(open(args.pool, encoding='utf-8'))
+    items = json.load(open(args.pool, encoding='utf-8')) if args.pool else []
     if args.limit:
         items = items[:args.limit]
 
+    # ── 编辑模式：一套入口，按参数决定改哪几项 ──
+    if args.mode == 'edit':
+        if not args.item:
+            ap.error('--mode edit 需要 --item')
+        ids = [x.strip() for x in args.item.split(',') if x.strip()]
+
+        async def _edit():
+            async with async_playwright() as pw:
+                b = await pw.chromium.connect_over_cdp('http://127.0.0.1:' + args.cdp)
+                ctx = b.contexts[0]
+                out = {}
+                for iid in ids:
+                    changes = {}
+
+                    if args.set_images:
+                        paths = [p.strip() for p in args.set_images.split(',') if p.strip()]
+                        imgs = []
+                        for p in paths[:5]:
+                            u, pix = await upload_image(ctx, p)
+                            imgs.append({'url': u, 'pix': pix, 'name': os.path.basename(p)})
+                            print('  上传 %s → %s' % (os.path.basename(p), u[:70]))
+                        while len(imgs) < 5:
+                            imgs.append({'url': ''})
+                        changes['mainImagesGroup'] = {'images': imgs}
+
+                    if args.remove_video:
+                        changes['auctionVideos'] = []
+                    elif args.set_video:
+                        if AsyncVideoUploader is None:
+                            print('视频模块不可用')
+                            return out
+                        upv = AsyncVideoUploader(ctx)
+                        cid = await upv.upload(args.set_video, verbose=False)
+                        if not cid:
+                            print('  视频上传失败，本条跳过')
+                            continue
+                        print('  contentId = %s' % cid)
+                        changes['auctionVideos'] = build_auction_videos(cid, upv.last_cover)
+
+                    if args.set_price:
+                        changes['price'] = str(args.set_price)
+                    if args.set_qty is not None:
+                        changes['quantity'] = int(args.set_qty)
+                    if args.set_title:
+                        changes['title'] = args.set_title
+
+                    if not changes:
+                        print('没有要改的字段，检查参数（--set-images / --set-video / --set-price …）')
+                        return out
+
+                    r = await edit_item(ctx, iid, changes)
+                    out[iid] = r
+                    print('%s → %s %s' % (iid, r['status'],
+                                          r.get('why') or r.get('heal') or ''))
+                return out
+
+        res_e = asyncio.run(_edit())
+        okn = sum(1 for v in res_e.values() if v['status'] == 'ok')
+        print('\n编辑完成：%d/%d' % (okn, len(res_e)))
+        return 0 if okn == len(res_e) else 1
+
     # ── 只用视频这一段（给已上架商品补视频，不碰发品额度）──
     if args.video_only:
+        if not args.pool:
+            ap.error('--video-only 需要 --pool')
         if AsyncVideoUploader is None:
             print('视频模块不可用')
             return 1
@@ -745,6 +934,8 @@ def _cli():
         return 0 if okv == len(res_v) else 1
 
     async def _run():
+        if not args.cat or not args.pool:
+            ap.error('--mode new 需要 --cat 和 --pool')
         async with async_playwright() as pw:
             b = await pw.chromium.connect_over_cdp('http://127.0.0.1:' + args.cdp)
             ctx = b.contexts[0]
